@@ -175,9 +175,235 @@
                          [downloader presentDownloadOptionsForMediaEntities:mediaEntities];
                      }];
 
+    // One-tap entry next to the original item: no media/format picking,
+    // GIFs save as real .gif files and videos as MP4, straight to Photos.
+    NSUInteger downloadableCount = 0;
+    BOOL hasGIF = NO;
+    for (TFSTwitterEntityMedia* media in mediaEntities) {
+        if ([media isKindOfClass:%c(TFSTwitterEntityMedia)] &&
+            (media.mediaType == 2 || media.mediaType == 3)) {
+            downloadableCount++;
+            if (media.mediaType == 2) {
+                hasGIF = YES;
+            }
+        }
+    }
+    NSString* language = NSLocale.preferredLanguages.firstObject ?: @"";
+    BOOL chinese = [language hasPrefix:@"zh"];
+    NSString* allTitle;
+    if (hasGIF) {
+        allTitle = downloadableCount > 1
+                       ? (chinese ? @"一键下载全部动图" : @"Download all GIFs")
+                       : (chinese ? @"一键下载动图" : @"Download GIF");
+    } else {
+        allTitle = downloadableCount > 1
+                       ? [[BHTBundle sharedBundle]
+                             localizedStringForKey:@"DOWNLOAD_ALL_VIDEOS_OPTION_TITLE"]
+                       : (chinese ? @"一键下载视频" : @"Download video");
+    }
+    TFNActionItem* downloadAllItem = [%c(TFNActionItem)
+        actionItemWithTitle:allTitle
+                  imageName:@"arrow_down_circle_stroke"
+                     action:^{
+                         [downloader downloadAllMediaEntities:mediaEntities];
+                     }];
+
     NSMutableArray* newItems = origItems ? [origItems mutableCopy] : [NSMutableArray array];
     NSUInteger insertIndex = newItems.count > 0 ? newItems.count - 1 : 0;
-    [newItems insertObject:downloadItem atIndex:insertIndex];
+    [newItems insertObject:downloadAllItem atIndex:insertIndex];
+    [newItems insertObject:downloadItem atIndex:insertIndex + 1];
     return newItems;
 }
+%end
+
+// MARK: - Long press a GIF to download it
+
+static const void* kNFBGIFLongPressKey = &kNFBGIFLongPressKey;
+static const void* kNFBGIFDownloaderKey = &kNFBGIFDownloaderKey;
+
+%hook _TtC21TweetMediaAttachments14MultiMediaView
+
+- (void)layoutSubviews {
+    %orig;
+    [self nfb_installGIFLongPressIfNeeded];
+}
+
+- (void)didMoveToWindow {
+    %orig;
+    [self nfb_installGIFLongPressIfNeeded];
+}
+
+%new
+- (void)nfb_installGIFLongPressIfNeeded {
+    if (![BHTSettings boolForKey:@"download_videos"] ||
+        objc_getAssociatedObject(self, kNFBGIFLongPressKey) != nil) {
+        return;
+    }
+
+    DownloadInlineButton* downloader = [%c(DownloadInlineButton) new];
+    UILongPressGestureRecognizer* longPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self
+                action:@selector(nfb_handleGIFLongPress:)];
+    longPress.minimumPressDuration = 0.45;
+    longPress.allowableMovement = 12.0;
+    longPress.cancelsTouchesInView = YES;
+    longPress.delegate = (id<UIGestureRecognizerDelegate>)downloader;
+
+    [self addGestureRecognizer:longPress];
+    objc_setAssociatedObject(self, kNFBGIFLongPressKey, longPress,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, kNFBGIFDownloaderKey, downloader,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+%new
+- (NSArray*)nfb_gifMediaEntities {
+    NSMutableArray* entities = [NSMutableArray new];
+    if (![self respondsToSelector:@selector(inlineMediaInfos)]) {
+        return entities;
+    }
+    for (TFSTwitterMediaInfo* info in self.inlineMediaInfos) {
+        TFSTwitterEntityMedia* media = info.mediaEntity;
+        if (media) {
+            [entities addObject:media];
+        }
+    }
+    return entities;
+}
+
+%new
+- (void)nfb_collectTileFramesFromView:(UIView*)view
+                               into:(NSMutableArray<NSValue*>*)frames {
+    for (UIView* subview in view.subviews) {
+        CGRect frame = [subview convertRect:subview.bounds toView:self];
+        CGFloat selfArea = CGRectGetWidth(self.bounds) * CGRectGetHeight(self.bounds);
+        CGFloat area = CGRectGetWidth(frame) * CGRectGetHeight(frame);
+        if (!subview.hidden && subview.alpha > 0.05 &&
+            CGRectGetWidth(frame) >= 44.0 && CGRectGetHeight(frame) >= 44.0 &&
+            area < selfArea * 0.98 &&
+            CGRectIntersectsRect(frame, self.bounds)) {
+            BOOL duplicate = NO;
+            for (NSValue* value in frames) {
+                CGRect existing = value.CGRectValue;
+                if (fabs(CGRectGetMinX(existing) - CGRectGetMinX(frame)) < 2.0 &&
+                    fabs(CGRectGetMinY(existing) - CGRectGetMinY(frame)) < 2.0 &&
+                    fabs(CGRectGetWidth(existing) - CGRectGetWidth(frame)) < 2.0 &&
+                    fabs(CGRectGetHeight(existing) - CGRectGetHeight(frame)) < 2.0) {
+                    duplicate = YES;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                [frames addObject:[NSValue valueWithCGRect:frame]];
+            }
+        }
+        [self nfb_collectTileFramesFromView:subview into:frames];
+    }
+}
+
+%new
+- (TFSTwitterEntityMedia*)nfb_gifMediaEntityAtPoint:(CGPoint)point {
+    NSArray* entities = [self nfb_gifMediaEntities];
+    if (entities.count == 0) {
+        return nil;
+    }
+    if (entities.count == 1) {
+        TFSTwitterEntityMedia* media = entities.firstObject;
+        return media.mediaType == 2 ? media : nil;
+    }
+
+    NSInteger index = -1;
+
+    // Carousel layout: the visible page is the media under the finger.
+    NSMutableArray<UIScrollView*>* scrollViews = [NSMutableArray new];
+    EnumerateSubviewsRecursively(self, ^(UIView* view) {
+        if ([view isKindOfClass:UIScrollView.class] &&
+            ((UIScrollView*)view).pagingEnabled &&
+            CGRectGetWidth(view.bounds) > 0) {
+            [scrollViews addObject:(UIScrollView*)view];
+        }
+    });
+    if (scrollViews.count > 0) {
+        UIScrollView* scrollView = scrollViews.firstObject;
+        NSInteger page = (NSInteger)llround(scrollView.contentOffset.x /
+                                            CGRectGetWidth(scrollView.bounds));
+        index = MAX(0, MIN(page, (NSInteger)entities.count - 1));
+    }
+
+    // Grid layout: match the touch to a media tile when the tile frames
+    // line up with the media count.
+    if (index < 0) {
+        NSMutableArray<NSValue*>* frames = [NSMutableArray new];
+        [self nfb_collectTileFramesFromView:self into:frames];
+        if (frames.count == entities.count) {
+            [frames sortUsingComparator:^NSComparisonResult(NSValue* a, NSValue* b) {
+                CGRect frameA = a.CGRectValue;
+                CGRect frameB = b.CGRectValue;
+                if (fabs(CGRectGetMinY(frameA) - CGRectGetMinY(frameB)) > 8.0) {
+                    return CGRectGetMinY(frameA) < CGRectGetMinY(frameB)
+                               ? NSOrderedAscending
+                               : NSOrderedDescending;
+                }
+                return CGRectGetMinX(frameA) < CGRectGetMinX(frameB)
+                           ? NSOrderedAscending
+                           : NSOrderedDescending;
+            }];
+            for (NSUInteger i = 0; i < frames.count; i++) {
+                if (CGRectContainsPoint(frames[i].CGRectValue, point)) {
+                    index = (NSInteger)i;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback to the usual X media grid shapes.
+    if (index < 0) {
+        CGFloat width = CGRectGetWidth(self.bounds);
+        CGFloat height = CGRectGetHeight(self.bounds);
+        if (entities.count == 2) {
+            index = width >= height ? (point.x < width / 2.0 ? 0 : 1)
+                                    : (point.y < height / 2.0 ? 0 : 1);
+        } else if (entities.count == 3) {
+            index = point.x < width / 2.0 ? 0 : (point.y < height / 2.0 ? 1 : 2);
+        } else if (entities.count == 4) {
+            NSInteger column = point.x < width / 2.0 ? 0 : 1;
+            NSInteger row = point.y < height / 2.0 ? 0 : 1;
+            index = row * 2 + column;
+        } else {
+            index = (NSInteger)(point.x / MAX(width, 1.0) * entities.count);
+            index = MAX(0, MIN(index, (NSInteger)entities.count - 1));
+        }
+    }
+
+    TFSTwitterEntityMedia* media = entities[index];
+    return media.mediaType == 2 ? media : nil;
+}
+
+%new
+- (void)nfb_handleGIFLongPress:(UILongPressGestureRecognizer*)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    CGPoint point = [recognizer locationInView:self];
+    TFSTwitterEntityMedia* media = [self nfb_gifMediaEntityAtPoint:point];
+    if (!media) {
+        return;
+    }
+
+    UIImpactFeedbackGenerator* feedback =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback prepare];
+    [feedback impactOccurred];
+
+    DownloadInlineButton* downloader =
+        objc_getAssociatedObject(self, kNFBGIFDownloaderKey);
+    if (!downloader) {
+        downloader = [%c(DownloadInlineButton) new];
+        objc_setAssociatedObject(self, kNFBGIFDownloaderKey, downloader,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [downloader downloadMediaEntity:media];
+}
+
 %end

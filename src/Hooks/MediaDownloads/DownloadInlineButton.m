@@ -7,6 +7,7 @@
 //
 
 #import "DownloadInlineButton.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import "Core/BHTBundle.h"
 #import "Core/BHTSettings.h"
@@ -107,8 +108,12 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
 }
 
 #pragma mark - DownloadInlineButton
-@interface DownloadInlineButton ()
+@interface DownloadInlineButton () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) TFNHUD* hud;
+@property (nonatomic, strong) NSArray<TFSTwitterEntityMedia*>* nfb_queue;
+@property (nonatomic, assign) NSUInteger nfb_queueIndex;
+@property (nonatomic, assign) NSUInteger nfb_successCount;
+@property (nonatomic, assign) NSUInteger nfb_failureCount;
 @end
 
 @implementation DownloadInlineButton
@@ -436,45 +441,29 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                                                    buildVariantItems(media, presentQualitySheet);
                                                }]];
             }];
-            // Offer a single item that grabs the best mp4 of every video. Downloads
-            // run one after another since they share the HUD and save sheet.
-            BOOL allVideos = YES;
-            for (TFSTwitterEntityMedia* media in videoEntities) {
-                if (media.mediaType != 3) {
-                    allVideos = NO;
-                    break;
-                }
-            }
-            if (allVideos && [BHTSettings boolForKey:@"download_all_videos"]) {
+            // One-tap entry: download every GIF/video in this post straight
+            // to Photos. GIFs become real .gif files, videos stay MP4.
+            {
                 NSArray<TFSTwitterEntityMedia*>* queue = videoEntities.copy;
+                BOOL chinese = [DownloadInlineButton nfb_prefersChinese];
+                BOOL hasGIF = NO;
+                for (TFSTwitterEntityMedia* media in queue) {
+                    if (media.mediaType == 2) {
+                        hasGIF = YES;
+                        break;
+                    }
+                }
+                NSString* allTitle = hasGIF
+                    ? (chinese ? @"一键下载全部动图" : @"Download all GIFs")
+                    : [[BHTBundle sharedBundle]
+                          localizedStringForKey:@"DOWNLOAD_ALL_VIDEOS_OPTION_TITLE"];
+                __weak typeof(self) weakSelf = self;
                 [groups
                     insertObject:[objc_getClass("TFNActionItem")
-                                     actionItemWithTitle:
-                                         [[BHTBundle sharedBundle]
-                                             localizedStringForKey:
-                                                 @"DOWNLOAD_ALL_VIDEOS_OPTION_TITLE"]
+                                     actionItemWithTitle:allTitle
                                                imageName:@"arrow_down_circle_stroke"
                                                   action:^{
-                                                      __block void (^downloadNext)(NSUInteger);
-                                                      downloadNext = ^(NSUInteger idx) {
-                                                          if (idx >= queue.count) {
-                                                              downloadNext = nil;
-                                                              return;
-                                                          }
-                                                          NSURL* url = bestMP4URL(queue[idx]);
-                                                          if (!url) {
-                                                              downloadNext(idx + 1);
-                                                              return;
-                                                          }
-                                                          ffmpegDownload(
-                                                              [NSString
-                                                                  stringWithFormat:@"-i %@ -c copy",
-                                                                                   url.absoluteString],
-                                                              @"mp4", 0, ^{
-                                                                  downloadNext(idx + 1);
-                                                              });
-                                                      };
-                                                      downloadNext(0);
+                                                      [weakSelf downloadAllMediaEntities:queue];
                                                   }]
                          atIndex:0];
             }
@@ -500,6 +489,558 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                                           animated:YES
                                         completion:nil];
     }
+}
+#pragma mark - GIF long-press gesture delegate
+
+// The long-press recognizer on MultiMediaView uses the downloader as its
+// delegate so a GIF long press downloads instead of also opening X's own
+// long-press menu. Photo-only media keeps the native menu.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer*)otherGestureRecognizer {
+    if (![otherGestureRecognizer isKindOfClass:UILongPressGestureRecognizer.class]) {
+        return YES;
+    }
+    UIView* view = gestureRecognizer.view;
+    if ([view respondsToSelector:@selector(inlineMediaInfos)]) {
+        id infos = ((id (*)(id, SEL))objc_msgSend)(view, @selector(inlineMediaInfos));
+        if ([infos isKindOfClass:NSArray.class]) {
+            for (id info in infos) {
+                if (![info respondsToSelector:@selector(mediaEntity)]) {
+                    continue;
+                }
+                id media = ((id (*)(id, SEL))objc_msgSend)(info, @selector(mediaEntity));
+                if ([media respondsToSelector:@selector(mediaType)] &&
+                    ((NSInteger (*)(id, SEL))objc_msgSend)(media, @selector(mediaType)) == 2) {
+                    return NO;
+                }
+            }
+        }
+    }
+    return YES;
+}
+
+#pragma mark - One-tap downloads
+
++ (NSMutableSet*)nfb_activeDownloaders {
+    static NSMutableSet* activeDownloaders;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        activeDownloaders = [NSMutableSet new];
+    });
+    return activeDownloaders;
+}
+
++ (BOOL)nfb_prefersChinese {
+    NSString* language = NSLocale.preferredLanguages.firstObject ?: @"";
+    return [language hasPrefix:@"zh"];
+}
+
+- (NSArray<TFSTwitterEntityMedia*>*)nfb_downloadableEntities:(NSArray*)mediaEntities {
+    NSMutableArray<TFSTwitterEntityMedia*>* entities = [NSMutableArray new];
+    NSMutableSet<NSString*>* seenURLs = [NSMutableSet new];
+    for (id object in mediaEntities ?: @[]) {
+        if (![object respondsToSelector:@selector(mediaType)] ||
+            ![object respondsToSelector:@selector(videoInfo)]) {
+            continue;
+        }
+        TFSTwitterEntityMedia* media = object;
+        if ((media.mediaType != 2 && media.mediaType != 3) ||
+            media.videoInfo.variants.count == 0) {
+            continue;
+        }
+        NSURL* url = [self nfb_bestURLForMedia:media];
+        if (!url || [seenURLs containsObject:url.absoluteString]) {
+            continue;
+        }
+        [seenURLs addObject:url.absoluteString];
+        [entities addObject:media];
+    }
+    return entities.copy;
+}
+
+- (NSURL*)nfb_bestURLForMedia:(TFSTwitterEntityMedia*)media {
+    NSURL* bestMP4URL = nil;
+    NSInteger bestPixels = -1;
+    NSURL* hlsURL = nil;
+    for (TFSTwitterEntityMediaVideoVariant* variant in media.videoInfo.variants) {
+        NSURL* url = variant.url.length ? [NSURL URLWithString:variant.url] : nil;
+        if (!url) {
+            continue;
+        }
+        if ([variant.contentType isEqualToString:@"video/mp4"]) {
+            NSArray<NSString*>* dims =
+                [[BHTManager getVideoQuality:url.absoluteString]
+                    componentsSeparatedByString:@"x"];
+            NSInteger pixels =
+                dims.count == 2 ? dims[0].integerValue * dims[1].integerValue : 0;
+            if (pixels > bestPixels) {
+                bestPixels = pixels;
+                bestMP4URL = url;
+            }
+        } else if ([variant.contentType isEqualToString:@"application/x-mpegURL"] &&
+                   !hlsURL) {
+            hlsURL = url;
+        }
+    }
+    return bestMP4URL ?: hlsURL;
+}
+
+- (void)downloadMediaEntity:(id)mediaEntity {
+    if (!mediaEntity) {
+        return;
+    }
+    [self downloadAllMediaEntities:@[mediaEntity]];
+}
+
+- (void)downloadAllMediaEntities:(NSArray*)mediaEntities {
+    NSArray<TFSTwitterEntityMedia*>* queue =
+        [self nfb_downloadableEntities:mediaEntities];
+    BOOL chinese = [DownloadInlineButton nfb_prefersChinese];
+    if (queue.count == 0) {
+        self.hud = [[objc_getClass("TFNHUD") alloc]
+            initWithText:chinese ? @"没有可下载的动图"
+                                 : @"No GIFs or videos to download"];
+        [self.hud show];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           [self.hud hide];
+                       });
+        return;
+    }
+
+    self.nfb_queue = queue;
+    self.nfb_queueIndex = 0;
+    self.nfb_successCount = 0;
+    self.nfb_failureCount = 0;
+    [[DownloadInlineButton nfb_activeDownloaders] addObject:self];
+    [self nfb_downloadNextInQueue];
+}
+
+- (NSString*)nfb_queueHUDTextWithDetail:(NSString*)detail {
+    BOOL chinese = [DownloadInlineButton nfb_prefersChinese];
+    NSString* base = [NSString
+        stringWithFormat:chinese ? @"下载中 %lu/%lu" : @"Downloading %lu/%lu",
+                         (unsigned long)MIN(self.nfb_queueIndex + 1, self.nfb_queue.count),
+                         (unsigned long)self.nfb_queue.count];
+    return detail.length ? [NSString stringWithFormat:@"%@ · %@", base, detail] : base;
+}
+
+- (void)nfb_finishQueue {
+    BOOL chinese = [DownloadInlineButton nfb_prefersChinese];
+    NSString* text;
+    if (self.nfb_failureCount == 0) {
+        text = [NSString stringWithFormat:chinese ? @"已保存 %lu 个到相册"
+                                                  : @"Saved %lu to Photos",
+                                          (unsigned long)self.nfb_successCount];
+    } else {
+        text = [NSString
+            stringWithFormat:chinese ? @"已保存 %lu 个，失败 %lu 个"
+                                     : @"Saved %lu, failed %lu",
+                             (unsigned long)self.nfb_successCount,
+                             (unsigned long)self.nfb_failureCount];
+    }
+    if (!self.hud) {
+        self.hud = [[objc_getClass("TFNHUD") alloc] initWithText:text];
+        [self.hud show];
+    } else {
+        [self.hud setText:text];
+    }
+
+    UINotificationFeedbackGenerator* feedback =
+        [UINotificationFeedbackGenerator new];
+    [feedback prepare];
+    [feedback notificationOccurred:self.nfb_failureCount == 0
+                                       ? UINotificationFeedbackTypeSuccess
+                                       : UINotificationFeedbackTypeWarning];
+
+    TFNHUD* hud = self.hud;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       [hud hide];
+                   });
+    self.nfb_queue = nil;
+    [[DownloadInlineButton nfb_activeDownloaders] removeObject:self];
+}
+
+- (void)nfb_downloadNextInQueue {
+    if (self.nfb_queueIndex >= self.nfb_queue.count) {
+        [self nfb_finishQueue];
+        return;
+    }
+
+    TFSTwitterEntityMedia* media = self.nfb_queue[self.nfb_queueIndex];
+    NSURL* url = [self nfb_bestURLForMedia:media];
+    if (!url) {
+        self.nfb_failureCount++;
+        self.nfb_queueIndex++;
+        [self nfb_downloadNextInQueue];
+        return;
+    }
+
+    BOOL isGIF = media.mediaType == 2;
+    NSString* ext = isGIF ? @"gif" : @"mp4";
+    NSString* args = isGIF
+        ? [NSString stringWithFormat:@"-i \"%@\" -an -vf "
+                                     @"split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                                     url.absoluteString]
+        : [NSString stringWithFormat:@"-i \"%@\" -c copy", url.absoluteString];
+    double durationMs = [media.videoInfo respondsToSelector:@selector(duration)]
+                            ? media.videoInfo.duration * 1000.0
+                            : 0.0;
+    NSURL* outFile = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
+        URLByAppendingPathComponent:[NSString
+                                        stringWithFormat:@"%@.%@",
+                                                         NSUUID.UUID.UUIDString,
+                                                         ext]];
+
+    if (!self.hud) {
+        self.hud = [[objc_getClass("TFNHUD") alloc]
+            initWithText:[self nfb_queueHUDTextWithDetail:nil]];
+        [self.hud show];
+    } else {
+        [self.hud setText:[self nfb_queueHUDTextWithDetail:nil]];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [FFmpegKit
+        executeAsync:[NSString stringWithFormat:@"%@ %@", args, outFile.path]
+        withCompleteCallback:^(FFmpegSession* session) {
+            ReturnCode* returnCode = [session getReturnCode];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
+                if ([ReturnCode isSuccess:returnCode]) {
+                    if (isGIF) {
+                        [BHTManager saveGIF:outFile];
+                    } else {
+                        [BHTManager save:outFile];
+                    }
+                    strongSelf.nfb_successCount++;
+                } else {
+                    strongSelf.nfb_failureCount++;
+                }
+                strongSelf.nfb_queueIndex++;
+                [strongSelf nfb_downloadNextInQueue];
+            });
+        }
+        withLogCallback:nil
+        withStatisticsCallback:^(Statistics* statistics) {
+            NSString* detail = nil;
+            if (durationMs > 0) {
+                detail = [BHTManager
+                    getDownloadingPercent:MIN([statistics getTime] / durationMs, 1.0)];
+            } else if ([statistics getSize] > 0) {
+                detail = [NSByteCountFormatter
+                    stringFromByteCount:[statistics getSize]
+                             countStyle:NSByteCountFormatterCountStyleFile];
+            }
+            if (!detail) {
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                [strongSelf.hud
+                    setText:[strongSelf nfb_queueHUDTextWithDetail:detail]];
+            });
+        }];
+}
+
+@end
+
+#pragma mark - NFBDownloadAllInlineButton
+
+@interface NFBDownloadAllInlineButton ()
+@property (nonatomic, assign) BOOL nfb_longPressTriggered;
+@end
+
+@implementation NFBDownloadAllInlineButton
+
++ (CGSize)buttonImageSizeUsingViewModel:(id)viewModel
+                                options:(NSUInteger)options
+                     overrideButtonSize:(CGSize)overrideSize
+                                account:(id)account {
+    return CGSizeZero;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        [self nfb_commonInitWithInlineType:131];
+    }
+    return self;
+}
+
+- (instancetype)initWithOptions:(NSUInteger)options
+                   overrideSize:(id)overrideSize
+                        account:(id)account {
+    if ((self = [super initWithFrame:CGRectZero])) {
+        [self nfb_commonInitWithInlineType:131];
+    }
+    return self;
+}
+
+- (instancetype)initWithInlineActionType:(NSUInteger)inlineActionType
+                                 options:(NSUInteger)options
+                          overrideSize:(id)overrideSize
+                               account:(id)account {
+    if ((self = [super initWithFrame:CGRectZero])) {
+        [self nfb_commonInitWithInlineType:inlineActionType];
+    }
+    return self;
+}
+
+- (void)nfb_commonInitWithInlineType:(NSUInteger)inlineActionType {
+    self.inlineActionType = inlineActionType;
+    self.displayType = 0;
+    self.tintColor = [UIColor colorWithRed:0.43 green:0.43 blue:0.44 alpha:1.0];
+    UIImage* image = [UIImage systemImageNamed:@"arrow.down.circle"];
+    if (!image) {
+        image = [UIImage systemImageNamed:@"arrow.down"];
+    }
+    [self setImage:image forState:UIControlStateNormal];
+    self.accessibilityLabel = @"Download all GIFs";
+    [self addTarget:self
+                  action:@selector(nfb_downloadAll:)
+        forControlEvents:UIControlEventTouchUpInside];
+
+    UILongPressGestureRecognizer* longPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self
+                action:@selector(nfb_showDownloadOptions:)];
+    longPress.minimumPressDuration = 0.45;
+    [self addGestureRecognizer:longPress];
+}
+
+- (id)_t1_imageNamed:(id)name fitSize:(CGSize)size fillColor:(id)fill {
+    return nil;
+}
+
++ (id)_t1_imageNamed:(id)name fitSize:(CGSize)size fillColor:(id)fill {
+    return nil;
+}
+
+- (void)setTouchInsets:(UIEdgeInsets)touchInsets {
+    _touchInsets = touchInsets;
+    self.imageEdgeInsets = touchInsets;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    CGRect hitRect = self.bounds;
+    UIEdgeInsets insets = UIEdgeInsetsEqualToEdgeInsets(self.hitTestEdgeInsets,
+                                                        UIEdgeInsetsZero)
+                              ? self.touchInsets
+                              : self.hitTestEdgeInsets;
+    if (!UIEdgeInsetsEqualToEdgeInsets(insets, UIEdgeInsetsZero)) {
+        hitRect = UIEdgeInsetsInsetRect(hitRect, insets);
+    }
+    return CGRectContainsPoint(hitRect, point);
+}
+
+- (BOOL)shouldShowCount {
+    return NO;
+}
+
++ (BOOL)shouldShowCount {
+    return NO;
+}
+
+- (double)extraWidth {
+    return 40.0;
+}
+
++ (double)extraWidth {
+    return 40.0;
+}
+
+- (double)extraWidthWithStyle {
+    return 40.0;
+}
+
++ (double)extraWidthWithStyle {
+    return 40.0;
+}
+
+- (CGFloat)trailingEdgeInset {
+    return 6.0;
+}
+
++ (CGFloat)trailingEdgeInset {
+    return 6.0;
+}
+
+- (NSUInteger)touchInsetPriority {
+    return 2;
+}
+
++ (NSUInteger)touchInsetPriority {
+    return 2;
+}
+
+- (NSUInteger)alternateInlineActionType {
+    return 6;
+}
+
++ (NSUInteger)alternateInlineActionType {
+    return 6;
+}
+
+- (NSUInteger)visibility {
+    return 1;
+}
+
++ (NSUInteger)visibility {
+    return 1;
+}
+
+- (NSString*)actionSheetTitle {
+    return nil;
+}
+
+- (void)statusDidUpdate:(id)status
+                options:(NSUInteger)options
+     displayTextOptions:(NSUInteger)displayTextOptions
+               animated:(BOOL)animated {
+    [self nfb_applyTint];
+}
+
+- (void)statusDidUpdate:(id)status
+                options:(NSUInteger)options
+     displayTextOptions:(NSUInteger)displayTextOptions
+               animated:(BOOL)animated
+       featureSwitches:(id)featureSwitches {
+    [self nfb_applyTint];
+}
+
+- (void)nfb_applyTint {
+    id host = nil;
+    if ([self.delegate respondsToSelector:@selector(delegate)]) {
+        host = [self.delegate delegate];
+    }
+    if ([host isKindOfClass:objc_getClass("T1SlideshowStatusView")] ||
+        [host isKindOfClass:objc_getClass("T1ImmersiveExploreCardView")]) {
+        self.tintColor = UIColor.whiteColor;
+    } else {
+        self.tintColor = [UIColor colorWithRed:0.43 green:0.43 blue:0.44 alpha:1.0];
+    }
+}
+
+- (NSArray*)nfb_mediaEntitiesFromObject:(id)object depth:(NSUInteger)depth {
+    if (!object || depth > 4) {
+        return nil;
+    }
+    if ([object isKindOfClass:NSArray.class]) {
+        return object;
+    }
+    SEL directSelectors[] = {@selector(representedMediaEntities),
+                             @selector(mediaEntities),
+                             @selector(media)};
+    for (NSUInteger i = 0; i < sizeof(directSelectors) / sizeof(SEL); i++) {
+        SEL selector = directSelectors[i];
+        if ([object respondsToSelector:selector]) {
+            id value = ((id (*)(id, SEL))objc_msgSend)(object, selector);
+            if ([value isKindOfClass:NSArray.class] && [value count] > 0) {
+                return value;
+            }
+        }
+    }
+    SEL containerSelectors[] = {@selector(entities),
+                               @selector(status),
+                               @selector(representedStatus),
+                               @selector(viewModel)};
+    for (NSUInteger i = 0; i < sizeof(containerSelectors) / sizeof(SEL); i++) {
+        SEL selector = containerSelectors[i];
+        if ([object respondsToSelector:selector]) {
+            id value = ((id (*)(id, SEL))objc_msgSend)(object, selector);
+            NSArray* entities = [self nfb_mediaEntitiesFromObject:value depth:depth + 1];
+            if (entities.count > 0) {
+                return entities;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)nfb_collectMediaEntitiesFromView:(UIView*)view
+                                  into:(NSMutableArray*)entities {
+    if ([view respondsToSelector:@selector(inlineMediaInfos)]) {
+        id infos = ((id (*)(id, SEL))objc_msgSend)(view, @selector(inlineMediaInfos));
+        if ([infos isKindOfClass:NSArray.class]) {
+            for (id info in infos) {
+                if ([info respondsToSelector:@selector(mediaEntity)]) {
+                    id media = ((id (*)(id, SEL))objc_msgSend)(info,
+                                                                @selector(mediaEntity));
+                    if (media && ![entities containsObject:media]) {
+                        [entities addObject:media];
+                    }
+                }
+            }
+        }
+    }
+    for (UIView* subview in view.subviews) {
+        [self nfb_collectMediaEntitiesFromView:subview into:entities];
+    }
+}
+
+- (NSArray*)nfb_currentMediaEntities {
+    NSMutableArray* candidates = [NSMutableArray new];
+    if (self.viewModel) {
+        [candidates addObject:self.viewModel];
+    }
+    if (self.delegate) {
+        [candidates addObject:self.delegate];
+        if ([self.delegate respondsToSelector:@selector(viewModel)]) {
+            id viewModel = [self.delegate viewModel];
+            if (viewModel) {
+                [candidates addObject:viewModel];
+            }
+        }
+        if ([self.delegate respondsToSelector:@selector(delegate)]) {
+            id host = [self.delegate delegate];
+            if (host) {
+                [candidates addObject:host];
+            }
+        }
+    }
+    for (id candidate in candidates) {
+        NSArray* entities = [self nfb_mediaEntitiesFromObject:candidate depth:0];
+        if (entities.count > 0) {
+            return entities;
+        }
+    }
+
+    UIView* ancestor = self.superview;
+    while (ancestor && ![ancestor isKindOfClass:UITableViewCell.class] &&
+           ![ancestor isKindOfClass:UICollectionViewCell.class]) {
+        ancestor = ancestor.superview;
+    }
+    UIView* root = ancestor ?: self.superview;
+    if (root) {
+        NSMutableArray* entities = [NSMutableArray new];
+        [self nfb_collectMediaEntitiesFromView:root into:entities];
+        if (entities.count > 0) {
+            return entities;
+        }
+    }
+    return @[];
+}
+
+- (void)nfb_downloadAll:(UIButton*)sender {
+    if (self.nfb_longPressTriggered) {
+        self.nfb_longPressTriggered = NO;
+        return;
+    }
+    DownloadInlineButton* downloader = [DownloadInlineButton new];
+    [downloader downloadAllMediaEntities:[self nfb_currentMediaEntities]];
+}
+
+- (void)nfb_showDownloadOptions:(UILongPressGestureRecognizer*)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    self.nfb_longPressTriggered = YES;
+    DownloadInlineButton* downloader = [DownloadInlineButton new];
+    [downloader presentDownloadOptionsForMediaEntities:[self nfb_currentMediaEntities]];
 }
 
 @end

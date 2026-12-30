@@ -1,4 +1,5 @@
 #import "HideUI.h"
+#import "../MediaDownloads/DownloadInlineButton.h"
 
 // The container builds its pages during initialization. Filter before it
 // resolves the initial tab and hands the pages to the segmented controller.
@@ -261,6 +262,40 @@
     Class downvoteButtonClass = %c(TTAStatusInlineDownvoteButton);
     if (downvoteButtonClass && [BHTSettings boolForKey:@"hide_downvote_button"]) {
         [newClasses removeObject:downvoteButtonClass];
+    }
+
+    // One-tap download-all button for posts with a GIF/video. Tap downloads
+    // everything straight to Photos; long press opens the original sheet.
+    if ([BHTSettings boolForKey:@"download_videos"]) {
+        BOOL hasDownloadableMedia = NO;
+        if ([arg1 respondsToSelector:@selector(isGIF)] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(arg1, @selector(isGIF))) {
+            hasDownloadableMedia = YES;
+        } else if ([arg1 respondsToSelector:@selector(isMediaEntityVideo)] &&
+                   ((BOOL (*)(id, SEL))objc_msgSend)(arg1,
+                                                     @selector(isMediaEntityVideo))) {
+            hasDownloadableMedia = YES;
+        } else if ([arg1 respondsToSelector:@selector(representedMediaEntities)]) {
+            id entities = ((id (*)(id, SEL))objc_msgSend)(
+                arg1, @selector(representedMediaEntities));
+            if ([entities isKindOfClass:NSArray.class]) {
+                for (id media in entities) {
+                    if ([media respondsToSelector:@selector(mediaType)]) {
+                        NSInteger mediaType = ((NSInteger (*)(id, SEL))objc_msgSend)(
+                            media, @selector(mediaType));
+                        if (mediaType == 2 || mediaType == 3) {
+                            hasDownloadableMedia = YES;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Class downloadButtonClass = %c(NFBDownloadAllInlineButton);
+        if (hasDownloadableMedia && downloadButtonClass &&
+            ![newClasses containsObject:downloadButtonClass]) {
+            [newClasses addObject:downloadButtonClass];
+        }
     }
 
     return [newClasses copy];
