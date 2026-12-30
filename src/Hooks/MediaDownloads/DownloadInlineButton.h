@@ -23,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)downloadAllMediaEntities:(NSArray*)mediaEntities;
 
 // Downloads a single GIF/video entity straight to Photos.
-- (void)downloadMediaEntity:(id)mediaEntity;
+- (void)downloadGIFEntity:(id)mediaEntity;
 
 @end
 

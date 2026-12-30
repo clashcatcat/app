@@ -8,6 +8,7 @@
 
 #import "DownloadInlineButton.h"
 #import <objc/message.h>
+#import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import "Core/BHTBundle.h"
 #import "Core/BHTSettings.h"
@@ -107,9 +108,24 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
     [[session dataTaskWithURL:url completionHandler:didLoadPlaylist] resume];
 }
 
+// Validate the bytes, not the extension. Never substitute the MP4 source.
+static NSUInteger NFBGIFFrames(NSURL *url) {
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return 0;
+    CFStringRef type = CGImageSourceGetType(src);
+    NSUInteger count = type && CFEqual(type, CFSTR("com.compuserve.gif")) &&
+        CGImageSourceGetStatus(src) == kCGImageStatusComplete ? CGImageSourceGetCount(src) : 0;
+    CFRelease(src);
+    return count;
+}
+
 #pragma mark - DownloadInlineButton
 @interface DownloadInlineButton () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) TFNHUD* hud;
+@property (nonatomic) BOOL nfb_forceGIF;
+@property (nonatomic) NSUInteger nfb_frames;
+@property (nonatomic, copy) NSString *nfb_error;
+- (void)nfb_downloadNextInQueue;
 @property (nonatomic, strong) NSArray<TFSTwitterEntityMedia*>* nfb_queue;
 @property (nonatomic, assign) NSUInteger nfb_queueIndex;
 @property (nonatomic, assign) NSUInteger nfb_successCount;
@@ -493,36 +509,6 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                                         completion:nil];
     }
 }
-#pragma mark - GIF long-press gesture delegate
-
-// The long-press recognizer on MultiMediaView uses the downloader as its
-// delegate so a GIF long press downloads instead of also opening X's own
-// long-press menu. Photo-only media keeps the native menu.
-- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer
-    shouldRecognizeSimultaneouslyWithGestureRecognizer:
-        (UIGestureRecognizer*)otherGestureRecognizer {
-    if (![otherGestureRecognizer isKindOfClass:UILongPressGestureRecognizer.class]) {
-        return YES;
-    }
-    UIView* view = gestureRecognizer.view;
-    if ([view respondsToSelector:@selector(inlineMediaInfos)]) {
-        id infos = ((id (*)(id, SEL))objc_msgSend)(view, @selector(inlineMediaInfos));
-        if ([infos isKindOfClass:NSArray.class]) {
-            for (id info in infos) {
-                if (![info respondsToSelector:@selector(mediaEntity)]) {
-                    continue;
-                }
-                id media = ((id (*)(id, SEL))objc_msgSend)(info, @selector(mediaEntity));
-                if ([media respondsToSelector:@selector(mediaType)] &&
-                    ((NSInteger (*)(id, SEL))objc_msgSend)(media, @selector(mediaType)) == 2) {
-                    return NO;
-                }
-            }
-        }
-    }
-    return YES;
-}
-
 #pragma mark - One-tap downloads
 
 + (NSMutableSet*)nfb_activeDownloaders {
@@ -589,10 +575,11 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
     return bestMP4URL ?: hlsURL;
 }
 
-- (void)downloadMediaEntity:(id)mediaEntity {
+- (void)downloadGIFEntity:(id)mediaEntity {
     if (!mediaEntity) {
         return;
     }
+    self.nfb_forceGIF = YES;
     [self downloadAllMediaEntities:@[mediaEntity]];
 }
 
@@ -612,6 +599,8 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
         return;
     }
 
+    self.nfb_error = nil;
+    self.nfb_frames = 0;
     self.nfb_queue = queue;
     self.nfb_queueIndex = 0;
     self.nfb_successCount = 0;
@@ -632,7 +621,11 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
 - (void)nfb_finishQueue {
     BOOL chinese = [DownloadInlineButton nfb_prefersChinese];
     NSString* text;
-    if (self.nfb_failureCount == 0) {
+    if (self.nfb_queue.count == 1 && self.nfb_error) {
+        text = self.nfb_error;
+    } else if (self.nfb_queue.count == 1 && self.nfb_frames > 1 && !self.nfb_failureCount) {
+        text = [NSString stringWithFormat:chinese ? @"NFB · 已保存 GIF（%lu 帧）" : @"NFB · GIF saved (%lu frames)", (unsigned long)self.nfb_frames];
+    } else if (self.nfb_failureCount == 0) {
         text = [NSString stringWithFormat:chinese ? @"已保存 %lu 个到相册"
                                                   : @"Saved %lu to Photos",
                                           (unsigned long)self.nfb_successCount];
@@ -662,6 +655,7 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                    dispatch_get_main_queue(), ^{
                        [hud hide];
                    });
+    self.nfb_forceGIF = NO;
     self.nfb_queue = nil;
     [[DownloadInlineButton nfb_activeDownloaders] removeObject:self];
 }
@@ -681,13 +675,13 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
         return;
     }
 
-    BOOL isGIF = media.mediaType == 2;
+    BOOL isGIF = self.nfb_forceGIF || media.mediaType == 2;
     NSString* ext = isGIF ? @"gif" : @"mp4";
-    NSString* args = isGIF
-        ? [NSString stringWithFormat:@"-i \"%@\" -an -vf "
-                                     @"split[a][b];[a]palettegen[p];[b][p]paletteuse",
-                                     url.absoluteString]
-        : [NSString stringWithFormat:@"-i \"%@\" -c copy", url.absoluteString];
+    NSArray *args = isGIF
+        ? @[@"-i", url.absoluteString, @"-map", @"0:v:0", @"-an", @"-vf",
+            @"split[a][b];[a]palettegen[p];[b][p]paletteuse",
+            @"-c:v", @"gif", @"-loop", @"0", @"-f", @"gif"]
+        : @[@"-i", url.absoluteString, @"-c", @"copy"];
     double durationMs = [media.videoInfo respondsToSelector:@selector(duration)]
                             ? media.videoInfo.duration * 1000.0
                             : 0.0;
@@ -705,29 +699,42 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
         [self.hud setText:[self nfb_queueHUDTextWithDetail:nil]];
     }
 
+    BOOL zh = [DownloadInlineButton nfb_prefersChinese];
     __weak typeof(self) weakSelf = self;
+    void (^finish)(BOOL, NSUInteger, NSString *) = ^(BOOL ok, NSUInteger frames, NSString *error) {
+        [[NSFileManager defaultManager] removeItemAtURL:outFile error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DownloadInlineButton *owner = weakSelf;
+            if (!owner) return;
+            if (ok) {
+                owner.nfb_successCount++;
+                owner.nfb_frames = frames;
+            } else {
+                owner.nfb_failureCount++;
+                owner.nfb_error = error;
+            }
+            owner.nfb_queueIndex++;
+            [owner nfb_downloadNextInQueue];
+        });
+    };
     [FFmpegKit
-        executeAsync:[NSString stringWithFormat:@"%@ %@", args, outFile.path]
+        executeWithArgumentsAsync:[args arrayByAddingObject:outFile.path]
         withCompleteCallback:^(FFmpegSession* session) {
-            ReturnCode* returnCode = [session getReturnCode];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) {
-                    return;
-                }
-                if ([ReturnCode isSuccess:returnCode]) {
-                    if (isGIF) {
-                        [BHTManager saveGIF:outFile];
-                    } else {
-                        [BHTManager save:outFile];
-                    }
-                    strongSelf.nfb_successCount++;
-                } else {
-                    strongSelf.nfb_failureCount++;
-                }
-                strongSelf.nfb_queueIndex++;
-                [strongSelf nfb_downloadNextInQueue];
-            });
+            NSUInteger frames = isGIF ? NFBGIFFrames(outFile) : 0;
+            if (![ReturnCode isSuccess:[session getReturnCode]] || (isGIF && frames < 2)) {
+                finish(NO, 0, isGIF ? (zh ? @"NFB · GIF 转换失败，未保存" : @"NFB · GIF conversion failed") : nil);
+                return;
+            }
+            [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+                PHAssetResourceCreationOptions *options = [PHAssetResourceCreationOptions new];
+                options.originalFilename = outFile.lastPathComponent;
+                options.uniformTypeIdentifier = isGIF ? @"com.compuserve.gif" : @"public.mpeg-4";
+                [request addResourceWithType:isGIF ? PHAssetResourceTypePhoto : PHAssetResourceTypeVideo
+                                     fileURL:outFile options:options];
+            } completionHandler:^(BOOL success, NSError *error) {
+                finish(success, frames, success ? nil : (zh ? @"NFB · 写入相册失败，请检查权限" : @"NFB · Could not save to Photos"));
+            }];
         }
         withLogCallback:nil
         withStatisticsCallback:^(Statistics* statistics) {
