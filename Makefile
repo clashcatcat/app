@@ -26,3 +26,8 @@ SUBPROJECTS += deps/flex deps/CallessKit
 endif
 
 include $(THEOS_MAKE_PATH)/aggregate.mk
+
+BHTwitter_CFLAGS += -I.theos/generated
+
+before-all::
+	python3 embed_resources.py

@@ -41,7 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (CGSize)buttonImageSizeUsingViewModel:(nullable id)viewModel
                                 options:(NSUInteger)options
-                     overrideButtonSize:(CGSize)overrideSize
+                     overrideButtonSize:(nullable id)overrideSize
                                 account:(nullable id)account;
 
 - (instancetype)initWithOptions:(NSUInteger)options
@@ -52,6 +52,14 @@ NS_ASSUME_NONNULL_BEGIN
                           overrideSize:(nullable id)overrideSize
                                account:(nullable id)account;
 
+@property (nonatomic, assign) NSInteger count;
+- (void)performCountChanges:(void (^ _Nullable)(void))changes animated:(BOOL)animated;
+- (BOOL)rollsCountDigits;
+- (CGFloat)leadingEdgeInset;
+- (CGFloat)horizontalLayoutOffset;
+
++ (BOOL)nfb_supportsInlineHost;
+- (BOOL)enabled;
 - (BOOL)shouldShowCount;
 - (double)extraWidth;
 - (CGFloat)trailingEdgeInset;

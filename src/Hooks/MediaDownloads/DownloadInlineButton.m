@@ -403,7 +403,9 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
         NSMutableArray<TFSTwitterEntityMedia*>* videoEntities =
             [NSMutableArray new];
         for (TFSTwitterEntityMedia* media in mediaEntities) {
-            if ((media.mediaType == 2 || media.mediaType == 3) &&
+            if ([media respondsToSelector:@selector(mediaType)] &&
+                [media respondsToSelector:@selector(videoInfo)] &&
+                (media.mediaType == 2 || media.mediaType == 3) &&
                 media.videoInfo.variants.count > 0) {
                 [videoEntities addObject:media];
             }
@@ -457,19 +459,20 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                     ? (chinese ? @"一键下载全部动图" : @"Download all GIFs")
                     : [[BHTBundle sharedBundle]
                           localizedStringForKey:@"DOWNLOAD_ALL_VIDEOS_OPTION_TITLE"];
-                __weak typeof(self) weakSelf = self;
+
                 [groups
                     insertObject:[objc_getClass("TFNActionItem")
                                      actionItemWithTitle:allTitle
                                                imageName:@"arrow_down_circle_stroke"
                                                   action:^{
-                                                      [weakSelf downloadAllMediaEntities:queue];
+                                                      [self downloadAllMediaEntities:queue];
                                                   }]
                          atIndex:0];
             }
             presentSheet(downloadTitle, groups);
         } else {
-            buildVariantItems(videoEntities.firstObject, presentQualitySheet);
+            if (videoEntities.count) buildVariantItems(videoEntities.firstObject, presentQualitySheet);
+            else [self downloadAllMediaEntities:@[]];
         }
     } @catch (__unused NSException* ex) {
         UIAlertController* alert = [UIAlertController
@@ -753,16 +756,92 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
 #pragma mark - NFBDownloadAllInlineButton
 
 @interface NFBDownloadAllInlineButton ()
-@property (nonatomic, assign) BOOL nfb_longPressTriggered;
+@property (nonatomic, weak) id account;
+@property (nonatomic, weak) id livePipelineTweetManager;
+@property (nonatomic) NSUInteger options, displayTextOptions, alternateInlineActionType;
+@property (nonatomic) BOOL shouldAppearDisabled, buttonNeedsVisualUpdate;
+@property (nonatomic, copy) NSString *customAXActionForAlternativeActionName;
+- (void)nfb_applyTint;
+- (void)nfb_downloadAll:(UIButton *)sender;
+- (void)nfb_showDownloadOptions:(UILongPressGestureRecognizer *)recognizer;
 @end
+
+// X queries every button in a row, even when that button has no count.
+// Check the host interface once. Never forward arbitrary messages to a dummy object.
+static BOOL NFBCompatibleMethods(Class host, Class candidate) {
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(host, &n);
+    BOOL valid = n > 0;
+    for (unsigned i=0; i<n && valid; ++i) {
+        SEL sel = method_getName(list[i]);
+        const char *name = sel_getName(sel);
+        if (name[0] == '_' || name[0] == '.' || !strcmp(name,"dealloc")) continue;
+        Method impl = class_getInstanceMethod(candidate, sel);
+        valid = impl && !strcmp(method_getTypeEncoding(list[i]), method_getTypeEncoding(impl));
+    }
+    free(list);
+    return valid;
+}
 
 @implementation NFBDownloadAllInlineButton
 
++ (BOOL)nfb_supportsInlineHost {
+    Class host = NSClassFromString(@"TTAStatusInlineActionButton");
+    if (!host) return NO;
+    static dispatch_once_t once;
+    static BOOL ok;
+    dispatch_once(&once, ^{
+        ok = NFBCompatibleMethods(host, self) &&
+             NFBCompatibleMethods(object_getClass(host), object_getClass(self));
+    });
+    return ok;
+}
+
+// UIControl uses isEnabled. X also asks for enabled directly.
+- (BOOL)enabled { return [self isEnabled]; }
+- (BOOL)appearsDisabled { return ![self isEnabled] || self.shouldAppearDisabled; }
+- (UIButton *)button { return self; }
+- (BOOL)displayOverDarkBackground { return NO; }
+- (NSUInteger)buttonSize { return 0; }
+- (id)animator { return self.buttonAnimator; }
+- (NSInteger)showDisabledEducationForReason { return 0; }
+- (void)setButtonNeedsVisualUpdate {
+    self.buttonNeedsVisualUpdate = YES;
+    [self nfb_applyTint];
+    [self setNeedsLayout];
+}
+- (void)didTap { if (![self appearsDisabled]) [self nfb_downloadAll:self]; }
+- (void)didTriggerAlternateAction {
+    if (![self appearsDisabled]) [self nfb_showDownloadOptions:nil];
+}
+- (void)didLongPressActionButton:(UILongPressGestureRecognizer *)gesture {
+    if (![self appearsDisabled]) [self nfb_showDownloadOptions:gesture];
+}
+- (void)performNonInteractiveAnimation { [self setNeedsDisplay]; }
+- (id)animationTypeForTransitionToSelectedState { return nil; }
+- (id)animationTypeForTransitionToUnselectedState { return nil; }
+- (UIColor *)buttonHoverColor { return self.tintColor; }
+- (UIColor *)titleColorForUIControlState:(NSUInteger)state { return self.tintColor; }
+- (UIColor *)tintColorForUIControlState:(NSUInteger)state { return self.tintColor; }
+- (UIColor *)selectableInteractiveTintColorForUIControlState:(NSUInteger)state actionTintColor:(UIColor *)color { return color ?: self.tintColor; }
+- (BOOL)shouldApplyTintColorToImageForUIControlState:(NSUInteger)state { return YES; }
+- (NSString *)buttonImageNameForUIControlState:(NSUInteger)state buttonSize:(NSUInteger)size { return @"arrow_down_circle_stroke"; }
+- (UIImageView *)createImageView { return [[UIImageView alloc] initWithImage:self.currentImage]; }
++ (NSString *)buttonImageNameForUIControlState:(NSUInteger)state viewModel:(id)model options:(NSUInteger)options account:(id)account { return @"arrow_down_circle_stroke"; }
++ (BOOL)disablesDisplayOverDarkBackgroundVariantWithViewModel:(id)model account:(id)account { return NO; }
++ (NSUInteger)quoteButtonSize { return 0; }
++ (UIFont *)fontForButtonSize:(NSUInteger)size { return [UIFont systemFontOfSize:13]; }
++ (UIColor *)disabledTintColor { return UIColor.tertiaryLabelColor; }
++ (BOOL)skipsRepeatedWork { return NO; }
++ (void)setSkipsRepeatedWork:(BOOL)value { /* Always refresh reused cells. */ }
++ (void)performActionBarPass:(void (^)(void))pass { if (pass) pass(); }
+
+
 + (CGSize)buttonImageSizeUsingViewModel:(id)viewModel
                                 options:(NSUInteger)options
-                     overrideButtonSize:(CGSize)overrideSize
+                     overrideButtonSize:(id)overrideSize
                                 account:(id)account {
-    return CGSizeZero;
+    return CGSizeMake(18, 18);
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -776,6 +855,8 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                    overrideSize:(id)overrideSize
                         account:(id)account {
     if ((self = [super initWithFrame:CGRectZero])) {
+        self.account = account;
+        self.options = options;
         [self nfb_commonInitWithInlineType:131];
     }
     return self;
@@ -786,6 +867,8 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                           overrideSize:(id)overrideSize
                                account:(id)account {
     if ((self = [super initWithFrame:CGRectZero])) {
+        self.account = account;
+        self.options = options;
         [self nfb_commonInitWithInlineType:inlineActionType];
     }
     return self;
@@ -793,6 +876,7 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
 
 - (void)nfb_commonInitWithInlineType:(NSUInteger)inlineActionType {
     self.inlineActionType = inlineActionType;
+    self.alternateInlineActionType = 6;
     self.displayType = 0;
     self.tintColor = [UIColor colorWithRed:0.43 green:0.43 blue:0.44 alpha:1.0];
     UIImage* image = [UIImage systemImageNamed:@"arrow.down.circle"];
@@ -808,6 +892,7 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
     UILongPressGestureRecognizer* longPress = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self
                 action:@selector(nfb_showDownloadOptions:)];
+    longPress.cancelsTouchesInView = YES;
     longPress.minimumPressDuration = 0.45;
     [self addGestureRecognizer:longPress];
 }
@@ -835,6 +920,25 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
         hitRect = UIEdgeInsetsInsetRect(hitRect, insets);
     }
     return CGRectContainsPoint(hitRect, point);
+}
+
+// X batches status updates for every action, including buttons without a counter.
+- (void)performCountChanges:(void (^)(void))changes animated:(BOOL)animated {
+    if (changes) {
+        changes();
+    }
+}
+
+- (BOOL)rollsCountDigits {
+    return NO;
+}
+
+- (CGFloat)leadingEdgeInset {
+    return 0;
+}
+
+- (CGFloat)horizontalLayoutOffset {
+    return 0;
 }
 
 - (BOOL)shouldShowCount {
@@ -877,9 +981,6 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
     return 2;
 }
 
-- (NSUInteger)alternateInlineActionType {
-    return 6;
-}
 
 + (NSUInteger)alternateInlineActionType {
     return 6;
@@ -901,6 +1002,10 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
                 options:(NSUInteger)options
      displayTextOptions:(NSUInteger)displayTextOptions
                animated:(BOOL)animated {
+    self.viewModel = status;
+    self.options = options;
+    self.displayTextOptions = displayTextOptions;
+    self.buttonNeedsVisualUpdate = NO;
     [self nfb_applyTint];
 }
 
@@ -909,6 +1014,10 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
      displayTextOptions:(NSUInteger)displayTextOptions
                animated:(BOOL)animated
        featureSwitches:(id)featureSwitches {
+    self.viewModel = status;
+    self.options = options;
+    self.displayTextOptions = displayTextOptions;
+    self.buttonNeedsVisualUpdate = NO;
     [self nfb_applyTint];
 }
 
@@ -1026,19 +1135,16 @@ static void LookupHLSResolutions(NSURL* url, BOOL hasMP4,
 }
 
 - (void)nfb_downloadAll:(UIButton*)sender {
-    if (self.nfb_longPressTriggered) {
-        self.nfb_longPressTriggered = NO;
-        return;
-    }
+    if ([self appearsDisabled]) return;
     DownloadInlineButton* downloader = [DownloadInlineButton new];
     [downloader downloadAllMediaEntities:[self nfb_currentMediaEntities]];
 }
 
 - (void)nfb_showDownloadOptions:(UILongPressGestureRecognizer*)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateBegan) {
+    if ([self appearsDisabled] || (recognizer && recognizer.state != UIGestureRecognizerStateBegan)) {
         return;
     }
-    self.nfb_longPressTriggered = YES;
+    [self cancelTrackingWithEvent:nil];
     DownloadInlineButton* downloader = [DownloadInlineButton new];
     [downloader presentDownloadOptionsForMediaEntities:[self nfb_currentMediaEntities]];
 }

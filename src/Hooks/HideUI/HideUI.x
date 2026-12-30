@@ -291,7 +291,7 @@
                 }
             }
         }
-        Class downloadButtonClass = %c(NFBDownloadAllInlineButton);
+        Class downloadButtonClass = [NFBDownloadAllInlineButton nfb_supportsInlineHost] ? NFBDownloadAllInlineButton.class : Nil;
         if (hasDownloadableMedia && downloadButtonClass &&
             ![newClasses containsObject:downloadButtonClass]) {
             [newClasses addObject:downloadButtonClass];

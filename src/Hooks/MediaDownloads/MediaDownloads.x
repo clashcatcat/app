@@ -221,6 +221,13 @@
 static const void* kNFBGIFLongPressKey = &kNFBGIFLongPressKey;
 static const void* kNFBGIFDownloaderKey = &kNFBGIFDownloaderKey;
 
+@interface _TtC21TweetMediaAttachments14MultiMediaView (NFBGIFLongPress)
+- (void)nfb_installGIFLongPressIfNeeded;
+- (NSArray*)nfb_gifMediaEntities;
+- (void)nfb_collectTileFramesFromView:(UIView*)view into:(NSMutableArray<NSValue*>*)frames;
+- (TFSTwitterEntityMedia*)nfb_gifMediaEntityAtPoint:(CGPoint)point;
+@end
+
 %hook _TtC21TweetMediaAttachments14MultiMediaView
 
 - (void)layoutSubviews {

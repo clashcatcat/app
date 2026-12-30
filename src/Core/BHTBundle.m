@@ -7,6 +7,26 @@
 
 #import "BHTBundle.h"
 
+#import "EmbeddedResources.h"
+
+static NSURL *NFBStandaloneResources(void) {
+    NSData *data = [NSData dataWithBytesNoCopy:(void *)nfbResources length:sizeof(nfbResources) freeWhenDone:NO];
+    NSDictionary *files = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
+    if (!files.count) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *parent = [[fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"NFB-ed9b527-v1" isDirectory:YES];
+    if (!parent) return nil;
+    NSURL *dir = [parent URLByAppendingPathComponent:@"BHTwitter.bundle" isDirectory:YES];
+    for (NSString *path in files) {
+        NSURL *url = [dir URLByAppendingPathComponent:path];
+        NSData *content = files[path];
+        if ([content isEqualToData:[NSData dataWithContentsOfURL:url]]) continue;
+        if (![fm createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil] ||
+            ![content writeToURL:url atomically:YES]) return nil;
+    }
+    return dir;
+}
+
 @interface BHTBundle ()
 @property (nonatomic, strong) NSBundle* mainBundle;
 @end
@@ -33,13 +53,16 @@
                                                  withExtension:@"bundle"];
         }
 
+        if (!bundlePath || ![NSBundle bundleWithURL:bundlePath]) {
+            bundlePath = NFBStandaloneResources();
+        }
         sharedBundle = [[self alloc] initWithBundlePath:bundlePath];
     });
     return sharedBundle;
 }
 - (instancetype)initWithBundlePath:(NSURL*)bundlePath {
     if (self = [super init]) {
-        self.mainBundle = [NSBundle bundleWithPath:[bundlePath path]];
+        self.mainBundle = bundlePath ? [NSBundle bundleWithURL:bundlePath] : nil;
     }
 
     return self;
@@ -53,7 +76,7 @@
         NSBundle* english = path ? [NSBundle bundleWithPath:path] : nil;
         localized = [english localizedStringForKey:key value:key table:nil] ?: key;
     }
-    return localized;
+    return localized ?: key ?: @"";
 }
 
 // Fetches one of Twitter's own strings, reusing the app's translations for
